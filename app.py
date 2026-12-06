@@ -7,7 +7,11 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
+import requests
 from flask import Flask, request, jsonify, send_file, render_template
+import comics
+import folder_art
 
 app = Flask(__name__)
 # Scratch dir: yt-dlp works here, and "download to my device" jobs are served from here.
@@ -21,6 +25,11 @@ POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "")
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small")
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 os.makedirs(LIBRARY_DIR, exist_ok=True)
+# Comics library: target of the /comics page (bind-mounted to OneDrive\Docs\Books\Comics).
+COMICS_DIR = os.environ.get("COMICS_DIR", os.path.join(os.path.dirname(__file__), "comics"))
+os.makedirs(COMICS_DIR, exist_ok=True)
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
 jobs = {}
 _whisper_model = None  # lazy-loaded singleton so app startup doesn't pay for it
@@ -428,6 +437,7 @@ def check_status(job_id):
     job = jobs.get(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
+    scratch = job.get("scratch")
     return jsonify({
         "status": job["status"],
         "error": job.get("error"),
@@ -435,6 +445,10 @@ def check_status(job_id):
         "transcript_status": job.get("transcript_status"),
         "transcript_error": job.get("transcript_error"),
         "transcript_source": job.get("transcript_source"),
+        # comics jobs only
+        "progress": job.get("progress"),
+        "files": job.get("files"),
+        "bytes": dir_size(scratch) if scratch and job["status"] == "downloading" else None,
     })
 
 
@@ -457,6 +471,188 @@ def get_transcript(job_id):
     with open(path, encoding="utf-8", errors="ignore") as f:
         text = f.read()
     return jsonify({"text": text, "filename": os.path.basename(path)})
+
+
+# --- Comics (GetComics via csandman/get-comics) ---------------------------------
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+GETCOMICS_RE = re.compile(r"^https?://(www\.)?getcomics\.(org|info)/[^/]+/[^/]+", re.IGNORECASE)
+
+
+def dir_size(path):
+    total = 0
+    for dirpath, _dirs, files in os.walk(path):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, f))
+            except OSError:
+                pass
+    return total
+
+
+def comic_target(publisher, series, year, loose=False):
+    """Resolve (publisher, series, year) to the library folder, reusing an existing
+    'Series (YYYY)' folder for later issues of the same run. Loose (standalone) books
+    go straight into the publisher folder unless a series folder already exists."""
+    publisher = comics.safe_segment(publisher, "Other")
+    existing = comics.find_existing_series(COMICS_DIR, publisher, series, year)
+    if existing:
+        publisher, year = existing
+    elif loose:
+        return os.path.join(COMICS_DIR, publisher)
+    return os.path.join(COMICS_DIR, publisher, comics.series_folder(series, year))
+
+
+def run_comic_download(job_id, url, publisher, series, year, loose=False):
+    job = jobs[job_id]
+    scratch = os.path.join(DOWNLOAD_DIR, f"{job_id}-comic")
+    os.makedirs(scratch, exist_ok=True)
+    job["scratch"] = scratch
+    log = []
+    env = {**os.environ, "FORCE_COLOR": "0", "NO_COLOR": "1"}
+    try:
+        proc = subprocess.Popen(
+            ["get-comics", "-u", url, "-o", scratch, "-z"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+        )
+        killer = threading.Timer(DOWNLOAD_TIMEOUT, proc.kill)
+        killer.start()
+        try:
+            for line in proc.stdout:
+                line = ANSI_RE.sub("", line).strip()
+                if line and not set(line) <= set("-"):
+                    log.append(line)
+                    job["progress"] = line[:160]
+            proc.wait()
+        finally:
+            killer.cancel()
+        if proc.returncode and proc.returncode < 0:
+            raise RuntimeError(f"Download timed out ({DOWNLOAD_TIMEOUT // 60} min limit)")
+
+        found = []
+        for dirpath, dirs, files in os.walk(scratch):
+            dirs[:] = [d for d in dirs if not d.startswith(".temp-")]
+            found += [os.path.join(dirpath, f) for f in files
+                      if os.path.splitext(f)[1].lower() in comics.COMIC_EXTS]
+        if not found:
+            # get-comics exits 0 even when every host failed; surface its last complaint.
+            errs = [l for l in log if "error" in l.lower() or "no downloads" in l.lower()]
+            raise RuntimeError((errs or log or ["get-comics produced no comic files"])[-1])
+
+        # A post is one unit (single issue, TPB, or a story-arc pack whose files span
+        # several series), so everything goes into the folder confirmed on the card.
+        # Only a single-file download can skip the series folder.
+        target_dir = comic_target(publisher, series, year, loose and len(found) == 1)
+        os.makedirs(target_dir, exist_ok=True)
+        saved = []
+        for src in sorted(found):
+            name, ext = os.path.splitext(os.path.basename(src))
+            ext = ext.lower()
+            if ext == ".cbr" and comics.is_zip(src):
+                ext = ".cbz"  # mislabelled zip; get-comics' unrar-based -z can't convert these
+            final = unique_path(target_dir, comics.safe_segment(name, job_id), ext)
+            shutil.move(src, final)
+            saved.append(os.path.relpath(final, COMICS_DIR))
+        job["files"] = saved
+        job["filename"] = saved[0] if len(saved) == 1 else f"{len(saved)} files"
+        # folder.jpg for a new publisher / series so Jellyfin shows a logo or cover.
+        job["progress"] = "Adding folder artwork..."
+        try:
+            publisher_name = os.path.relpath(target_dir, COMICS_DIR).split(os.sep)[0]
+            folder_art.ensure_art(COMICS_DIR, publisher_name, target_dir, log=lambda m: None)
+        except Exception:
+            pass
+        job["status"] = "done"
+    except Exception as e:
+        job["status"] = "error"
+        job["error"] = str(e)
+    finally:
+        job.pop("scratch", None)
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+ART_SWEEP_HOURS = float(os.environ.get("ART_SWEEP_HOURS", 12))
+
+
+def art_sweeper():
+    """Keep folder.jpg artwork filled in for the whole comics library, including comics
+    added by hand (outside this page). Existing artwork is never overwritten."""
+    while True:
+        try:
+            made = folder_art.ensure_library_art(COMICS_DIR, log=lambda m: None)
+            if made:
+                print(f"[comics] folder art sweep: {len(made)} folder.jpg written", flush=True)
+        except Exception as e:
+            print(f"[comics] folder art sweep failed: {e}", flush=True)
+        if ART_SWEEP_HOURS <= 0:
+            return
+        time.sleep(ART_SWEEP_HOURS * 3600)
+
+
+threading.Thread(target=art_sweeper, daemon=True).start()
+
+
+@app.route("/comics")
+def comics_page():
+    return render_template("comics.html")
+
+
+@app.route("/api/comics/publishers")
+def comics_publishers():
+    existing = [d for d in os.listdir(COMICS_DIR)
+                if os.path.isdir(os.path.join(COMICS_DIR, d)) and not d.startswith(("_", "."))]
+    return jsonify({"publishers": sorted(set(comics.DEFAULT_PUBLISHERS) | set(existing))})
+
+
+@app.route("/api/comics/info", methods=["POST"])
+def comics_info():
+    url = (request.json or {}).get("url", "").strip()
+    if not GETCOMICS_RE.match(url):
+        return jsonify({"error": "Not a GetComics post URL"}), 400
+
+    info = {"title": comics.title_from_url(url), "publisher": comics.publisher_from_url(url) or "Other"}
+    try:
+        res = requests.get(url, headers={"User-Agent": BROWSER_UA}, timeout=20)
+        res.raise_for_status()
+        info.update(comics.parse_post(res.text))
+    except Exception as e:
+        # Preview is best-effort; get-comics loads the page with a real browser anyway.
+        info["warning"] = f"Couldn't load page preview ({e.__class__.__name__})"
+
+    series, year = comics.parse_comic_name(info["title"])
+    year = year or info.get("year")
+    existing = comics.find_existing_series(COMICS_DIR, info["publisher"], series, year)
+    info.update({"series": series, "year": year, "existing": bool(existing),
+                 "loose": not existing and comics.is_standalone(info["title"])})
+    if existing:
+        info["publisher"], info["year"] = existing[0], existing[1] or year
+    return jsonify(info)
+
+
+@app.route("/api/comics/download", methods=["POST"])
+def comics_download():
+    data = request.json or {}
+    url = data.get("url", "").strip()
+    series = (data.get("series") or "").strip()
+    if not GETCOMICS_RE.match(url):
+        return jsonify({"error": "Not a GetComics post URL"}), 400
+    if not series:
+        return jsonify({"error": "Series name is required"}), 400
+    try:
+        year = int(data["year"]) if data.get("year") else None
+    except (TypeError, ValueError):
+        return jsonify({"error": "Year must be a number"}), 400
+    publisher = (data.get("publisher") or "").strip() or "Other"
+    loose = bool(data.get("loose"))
+
+    job_id = uuid.uuid4().hex[:10]
+    jobs[job_id] = {"job_id": job_id, "status": "downloading", "url": url, "title": data.get("title", ""),
+                    "dest": "server", "started": time.time()}
+    thread = threading.Thread(target=run_comic_download, args=(job_id, url, publisher, series, year, loose))
+    thread.daemon = True
+    thread.start()
+    folder = os.path.relpath(comic_target(publisher, series, year, loose), COMICS_DIR)
+    return jsonify({"job_id": job_id, "folder": folder})
 
 
 if __name__ == "__main__":

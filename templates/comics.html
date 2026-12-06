@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Comics↓</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/reclip.css">
+  <style>
+    /* Comic covers are portrait */
+    .card-thumb.cover { width: 84px; min-width: 84px; height: 126px; }
+    .fields {
+      display: grid;
+      grid-template-columns: 1fr 1.6fr 72px;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .fields label {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      font-size: 0.7rem;
+      color: var(--muted-foreground);
+    }
+    .fields input {
+      height: 30px;
+      padding: 0 8px;
+      border: 1px solid var(--border);
+      border-radius: calc(var(--radius) - 2px);
+      background: transparent;
+      color: var(--foreground);
+      font-family: inherit;
+      font-size: 0.8rem;
+      outline: none;
+      min-width: 0;
+    }
+    .fields input:focus-visible {
+      border-color: var(--ring);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--ring) 25%, transparent);
+    }
+    .path-preview {
+      font-family: 'Geist Mono', ui-monospace, monospace;
+      font-size: 0.72rem;
+      color: var(--muted-foreground);
+      word-break: break-all;
+      margin-bottom: 10px;
+    }
+    .path-preview .tag { color: var(--success); font-family: 'Geist', sans-serif; }
+    .saved-list {
+      list-style: none;
+      font-family: 'Geist Mono', ui-monospace, monospace;
+      font-size: 0.72rem;
+      color: var(--muted-foreground);
+      margin-top: 6px;
+      word-break: break-all;
+      max-height: 140px;
+      overflow-y: auto;
+    }
+    .card-warn { font-size: 0.72rem; color: var(--muted-foreground); margin-bottom: 6px; }
+    @media (max-width: 500px) {
+      .card-thumb.cover { width: 100%; height: 220px; }
+      .card-thumb.cover img { object-fit: contain; }
+      .fields { grid-template-columns: 1fr 1fr; }
+      .fields label.series { grid-column: 1 / -1; order: -1; }
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <nav class="topnav pill-group">
+      <a class="pill" href="/">Videos</a>
+      <a class="pill active" href="/comics">Comics</a>
+    </nav>
+    <div class="brand">
+      <h1>Comics<span style="text-decoration: underline; text-underline-offset: 3px;">↓</span></h1>
+      <p>GetComics &rarr; Books\Comics &middot; powered by get-comics</p>
+    </div>
+
+    <textarea id="urls" placeholder="Paste one or more getcomics.org post URLs..." rows="2"></textarea>
+    <p class="hint">Saved as <code>Publisher\Series (Year)\</code>; standalone books (omnibus, graphic novel, one-shot) go straight into <code>Publisher\</code>. Check each card before saving.</p>
+
+    <div class="controls">
+      <button class="fetch-btn" id="goBtn" onclick="go()">Fetch</button>
+    </div>
+
+    <div id="cards" class="cards"></div>
+    <datalist id="publishers"></datalist>
+
+    <div class="footer">
+      Main server &middot; MediaFire &middot; MEGA &middot; Zippyshare &middot; UsersCloud<br>
+      .cbr is converted to .cbz &middot; packs (.zip) are extracted
+    </div>
+  </div>
+
+  <script>
+    let cardData = [];
+
+    function parseUrls(text) {
+      return [...new Set(text.split(/[\s,]+/).map(u => u.trim()).filter(u => u.startsWith('http')))];
+    }
+
+    function esc(s) {
+      const d = document.createElement('div');
+      d.textContent = s ?? '';
+      return d.innerHTML;
+    }
+
+    function fmtBytes(n) {
+      if (!n) return '';
+      const u = ['B', 'KB', 'MB', 'GB'];
+      let i = 0;
+      while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+      return `${n.toFixed(i > 1 ? 1 : 0)} ${u[i]}`;
+    }
+
+    // Mirrors comics.safe_segment / series_folder on the server.
+    function seg(s) {
+      return (s || '').replace(/[\\/:*?"<>|]/g, '').replace(/\s+/g, ' ').trim().replace(/^[ .]+|[ .]+$/g, '');
+    }
+    function folderFor(c) {
+      const pub = `Comics\\${seg(c.publisher) || 'Other'}\\`;
+      if (c.loose && !c.multi) return pub;
+      const series = seg(c.series) || '?';
+      return `${pub}${c.year ? `${series} (${c.year})` : series}\\`;
+    }
+
+    fetch('/api/comics/publishers').then(r => r.json()).then(d => {
+      document.getElementById('publishers').innerHTML =
+        (d.publishers || []).map(p => `<option value="${esc(p)}">`).join('');
+    }).catch(() => {});
+
+    document.getElementById('urls').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); go(); }
+    });
+
+    async function go() {
+      const urls = parseUrls(document.getElementById('urls').value);
+      if (!urls.length) return;
+
+      const btn = document.getElementById('goBtn');
+      btn.disabled = true;
+      btn.textContent = 'Loading...';
+      document.getElementById('cards').innerHTML = '';
+      cardData = [];
+
+      for (const url of urls) {
+        const idx = cardData.length;
+        cardData.push({ url, status: 'loading' });
+        renderCard(idx);
+        try {
+          const res = await fetch('/api/comics/info', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url }),
+          });
+          const data = await res.json();
+          cardData[idx] = data.error
+            ? { ...cardData[idx], status: 'info-error', error: data.error }
+            : { ...cardData[idx], ...data, status: 'ready' };
+        } catch (err) {
+          cardData[idx] = { ...cardData[idx], status: 'info-error', error: err.message };
+        }
+        renderCard(idx);
+      }
+
+      if (cardData.filter(c => c.status === 'ready').length > 1) renderSaveAll();
+      btn.disabled = false;
+      btn.textContent = 'Fetch';
+    }
+
+    function setField(idx, key, value) {
+      cardData[idx][key] = value;
+      const p = document.getElementById(`path-${idx}`);
+      if (p) p.textContent = folderFor(cardData[idx]);
+    }
+
+    function renderCard(idx) {
+      const c = cardData[idx];
+      let el = document.getElementById(`card-${idx}`);
+      if (!el) {
+        el = document.createElement('div');
+        el.id = `card-${idx}`;
+        document.getElementById('cards').appendChild(el);
+      }
+
+      if (c.status === 'loading') {
+        el.className = 'card';
+        el.innerHTML = `
+          <div class="card-thumb cover loading"></div>
+          <div class="card-body">
+            <div class="skeleton-line medium"></div>
+            <div class="skeleton-line short"></div>
+          </div>`;
+        return;
+      }
+
+      if (c.status === 'info-error') {
+        el.className = 'card card-error';
+        el.innerHTML = `
+          <div class="card-thumb">
+            <div class="card-error-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="card-title" style="color:var(--error)">Could not fetch comic</div>
+            <div class="card-error-msg">${esc(c.error)}</div>
+            <div class="card-error-url">${esc(c.url)}</div>
+          </div>`;
+        return;
+      }
+
+      el.className = 'card';
+      const thumb = c.cover
+        ? `<img src="${esc(c.cover)}" alt="" referrerpolicy="no-referrer">`
+        : `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>`;
+      const meta = [c.size, c.multi ? 'multi-file pack' : ''].filter(Boolean).join(' · ');
+
+      let body = '';
+      if (c.status === 'ready' || c.status === 'error') {
+        body = `
+          ${c.warning ? `<div class="card-warn">${esc(c.warning)}</div>` : ''}
+          <div class="fields">
+            <label>Publisher<input list="publishers" value="${esc(c.publisher)}" oninput="setField(${idx}, 'publisher', this.value)"></label>
+            <label class="series">Series<input value="${esc(c.series)}" oninput="setField(${idx}, 'series', this.value)"></label>
+            <label>Year<input inputmode="numeric" maxlength="4" value="${esc(c.year ?? '')}" oninput="setField(${idx}, 'year', this.value.trim())"></label>
+          </div>
+          <div class="path-preview"><span id="path-${idx}">${esc(folderFor(c))}</span>
+            ${c.existing ? '<span class="tag">&middot; existing series</span>' : ''}</div>
+          <div class="card-actions">
+            ${c.existing || c.multi ? '' : `<label class="transcript-toggle" title="Unchecked: save the file directly in the publisher folder (omnibus, graphic novel, one-shot)">
+              <input type="checkbox" ${c.loose ? '' : 'checked'} onchange="setField(${idx}, 'loose', !this.checked)"> Series folder</label>`}
+            <button class="card-dl-btn server" onclick="saveCard(${idx})">${c.status === 'error' ? 'Retry' : 'Save to library'}</button>
+            ${c.status === 'error' ? `<span class="card-status error">${esc(c.error)}</span>` : ''}
+          </div>`;
+      } else if (c.status === 'downloading') {
+        const got = c.bytes ? fmtBytes(c.bytes) + (c.size ? ` / ${c.size}` : '') + ' · ' : '';
+        body = `
+          <div class="path-preview">${esc(c.folder || folderFor(c))}</div>
+          <div class="card-actions"><span class="card-status downloading"><span class="spin"></span> ${esc(got)}${esc(c.progress || 'Starting get-comics...')}</span></div>`;
+      } else if (c.status === 'done') {
+        body = `
+          <div class="card-actions"><span class="card-status done">Saved ${c.files.length} file${c.files.length === 1 ? '' : 's'} to library</span></div>
+          <ul class="saved-list">${c.files.map(f => `<li>Comics\\${esc(f.replaceAll('/', '\\'))}</li>`).join('')}</ul>`;
+      }
+
+      el.innerHTML = `
+        <div class="card-thumb cover">${thumb}</div>
+        <div class="card-body" style="justify-content:flex-start">
+          <div class="card-title">${esc(c.title || 'Untitled')}</div>
+          <div class="card-meta">${esc(meta)}</div>
+          ${body}
+        </div>`;
+    }
+
+    function renderSaveAll() {
+      const bar = document.createElement('div');
+      bar.id = 'dl-all-bar';
+      bar.className = 'dl-all-bar';
+      bar.innerHTML = `<button class="dl-all-btn server" onclick="saveAll(this)">Save All to Library</button>`;
+      document.getElementById('cards').appendChild(bar);
+    }
+
+    async function saveCard(idx) {
+      const c = cardData[idx];
+      c.status = 'downloading';
+      c.error = null;
+      c.progress = null;
+      c.bytes = null;
+      renderCard(idx);
+      try {
+        const res = await fetch('/api/comics/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: c.url, title: c.title, publisher: c.publisher, series: c.series, year: c.year, loose: !!c.loose && !c.multi }),
+        });
+        const data = await res.json();
+        if (data.error) throw new Error(data.error);
+        c.jobId = data.job_id;
+        c.folder = 'Comics\\' + data.folder.replaceAll('/', '\\') + '\\';
+        await pollCard(idx);
+      } catch (err) {
+        c.status = 'error';
+        c.error = err.message;
+        renderCard(idx);
+      }
+    }
+
+    // Resolves once the job finishes, so "Save All" downloads one comic at a time.
+    function pollCard(idx) {
+      const c = cardData[idx];
+      return new Promise(resolve => {
+        const iv = setInterval(async () => {
+          try {
+            const res = await fetch(`/api/status/${c.jobId}`);
+            const data = await res.json();
+            if (data.status === 'downloading') {
+              c.progress = data.progress;
+              c.bytes = data.bytes;
+            } else {
+              clearInterval(iv);
+              c.status = data.status === 'done' ? 'done' : 'error';
+              c.error = data.error || 'Download failed';
+              c.files = data.files || [];
+              resolve();
+            }
+          } catch {
+            clearInterval(iv);
+            c.status = 'error';
+            c.error = 'Lost connection to server';
+            resolve();
+          }
+          renderCard(idx);
+        }, 1000);
+      });
+    }
+
+    async function saveAll(btn) {
+      btn.disabled = true;
+      for (let i = 0; i < cardData.length; i++) {
+        if (cardData[i].status === 'ready') await saveCard(i);
+      }
+      btn.disabled = false;
+    }
+  </script>
+</body>
+</html>
