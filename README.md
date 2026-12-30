@@ -74,5 +74,9 @@ Customisations for running alongside Jellyfin. Upstream base: `averygan/reclip@1
 - `deno` + `yt-dlp[default]` in the image for full YouTube support.
 - `DOWNLOAD_TIMEOUT` env var (seconds, default 1800) replaces the hard-coded 5 min limit.
 - `.gitattributes` forces LF endings (shell scripts break with CRLF).
+- **Comics** page (`/comics`): GetComics posts are downloaded with get-comics (main/mirror servers, Mega, MediaFire). Books it can't get, including posts that only have Pixeldrain / Terabox / Vikingfile buttons, are fetched by `hosts.py` instead: Pixeldrain first, then Terabox. Packs shipped as `.zip` are unpacked and RAR `.cbr` files are repacked as `.cbz` (with `bsdtar`).
+  - `PIXELDRAIN_API_KEY` (optional): a Pixeldrain account API key, sent with every Pixeldrain request (may lift free-tier limits).
+  - `TERABOX_COOKIE` (optional, off by default): the `ndus` cookie of a logged-in Terabox account (`ndus=...` or just the value). Terabox only gives download links to logged-in sessions; the cookie expires after a while.
+  - Vikingfile is not supported (its downloads sit behind a Cloudflare Turnstile captcha). The preview card warns when a post only has hosts that can't be used.
 
 Sync upstream: `git fetch upstream && git merge upstream/main`.

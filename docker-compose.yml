@@ -7,6 +7,10 @@ services:
       - "8899:8899"
     volumes:
       - reclip-downloads:/app/downloads
+    environment:
+      # Comics fallback hosts (see README): both optional.
+      - PIXELDRAIN_API_KEY=${PIXELDRAIN_API_KEY:-}
+      - TERABOX_COOKIE=${TERABOX_COOKIE:-}
     restart: unless-stopped
 
 volumes:

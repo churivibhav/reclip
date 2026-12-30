@@ -217,7 +217,7 @@
       const thumb = c.cover
         ? `<img src="${esc(c.cover)}" alt="" referrerpolicy="no-referrer">`
         : `<div class="no-thumb"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg></div>`;
-      const meta = [c.size, c.multi ? 'multi-file pack' : ''].filter(Boolean).join(' · ');
+      const meta = [c.size, c.multi ? 'multi-file pack' : '', (c.sources || []).join(' / ')].filter(Boolean).join(' · ');
 
       let body = '';
       if (c.status === 'ready' || c.status === 'error') {
@@ -240,10 +240,11 @@
         const got = c.bytes ? fmtBytes(c.bytes) + (c.size ? ` / ${c.size}` : '') + ' · ' : '';
         body = `
           <div class="path-preview">${esc(c.folder || folderFor(c))}</div>
-          <div class="card-actions"><span class="card-status downloading"><span class="spin"></span> ${esc(got)}${esc(c.progress || 'Starting get-comics...')}</span></div>`;
+          <div class="card-actions"><span class="card-status downloading"><span class="spin"></span> ${esc(got)}${esc(c.progress || 'Starting...')}</span></div>`;
       } else if (c.status === 'done') {
         body = `
           <div class="card-actions"><span class="card-status done">Saved ${c.files.length} file${c.files.length === 1 ? '' : 's'} to library</span></div>
+          ${(c.warnings || []).map(w => `<div class="card-warn">${esc(w)}</div>`).join('')}
           <ul class="saved-list">${c.files.map(f => `<li>Comics\\${esc(f.replaceAll('/', '\\'))}</li>`).join('')}</ul>`;
       }
 
@@ -305,6 +306,7 @@
               c.status = data.status === 'done' ? 'done' : 'error';
               c.error = data.error || 'Download failed';
               c.files = data.files || [];
+              c.warnings = data.warnings || [];
               resolve();
             }
           } catch {

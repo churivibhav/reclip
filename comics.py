@@ -152,8 +152,66 @@ def title_from_url(url):
     return parts[-1].replace("-", " ").title() if parts else url
 
 
+# Download hosts on a GetComics post, matched against a button's title or a pack
+# link's text (lowercased, whitespace removed). "mega" goes last so it can't shadow others.
+HOST_KEYS = [
+    ("downloadnow", "main"), ("mainserver", "main"), ("link1", "main"),
+    ("mirror", "mirror"), ("link2", "mirror"),
+    ("mediafire", "mediafire"), ("zippyshare", "zippyshare"), ("userscloud", "userscloud"),
+    ("pixeldrain", "pixeldrain"), ("terabox", "terabox"), ("vikingfile", "vikingfile"),
+    ("mega", "mega"),
+]
+
+
+def _host_key(text):
+    t = re.sub(r"\s", "", (text or "").lower())
+    for needle, key in HOST_KEYS:
+        if needle in t:
+            return key
+    return None
+
+
+def _button_title(anchor):
+    """Title of a button set in a multi-book post: the first <strong> of the paragraph
+    above it (the same rule get-comics uses, so its failure messages match)."""
+    p = anchor.find_previous(lambda t: t.name == "p" and t.find("strong"))
+    return p.find("strong").get_text(" ", strip=True) if p else ""
+
+
+def parse_links(content, title=""):
+    """Group a post's download links by book: [{"title", "links": {host: url}}].
+
+    Posts use either button sets (a[title="DOWNLOAD NOW" / "PIXELDRAIN" ...], one set per
+    book, a repeated host starting the next set) or a <li> per book whose links are named
+    "Main Server", "PIXELDRAIN", .... Weekly packs that only link to other posts give [].
+    """
+    groups = []
+    buttons = [(a, _host_key(a.get("title"))) for a in content.select("a[title][href]")]
+    buttons = [(a, key) for a, key in buttons if key]
+    if buttons:
+        current = None
+        for a, key in buttons:
+            if current is None or key in current["links"]:
+                current = {"title": _button_title(a), "links": {}}
+                groups.append(current)
+            current["links"][key] = a["href"]
+        if len(groups) == 1 and title:
+            groups[0]["title"] = title
+        return groups
+    for li in content.select("li"):
+        links = {}
+        for a in li.find_all("a", href=True):
+            key = _host_key(a.get_text())
+            if key and key not in links:
+                links[key] = a["href"]
+        if links:
+            text = "".join(li.find_all(string=True, recursive=False)).strip()
+            groups.append({"title": text.rstrip(" :"), "links": links})
+    return groups
+
+
 def parse_post(html):
-    """Pull preview fields out of a GetComics post page."""
+    """Pull preview fields and download links out of a GetComics post page."""
     soup = BeautifulSoup(html, "html.parser")
     info = {}
     h1 = soup.find("h1")
@@ -170,7 +228,13 @@ def parse_post(html):
     m = re.search(r"Size\s*:\s*([\d.,]+\s*[KMGT]?B)", text, re.IGNORECASE)
     if m:
         info["size"] = m.group(1)
-    # More than one main-server button, or a list of per-issue links = multi-file pack.
-    buttons = content.select('a[title="DOWNLOAD NOW" i]')
-    info["multi"] = len(buttons) > 1 or (not buttons and bool(content.select("li a")))
+    groups = parse_links(content, info.get("title", ""))
+    info["groups"] = groups
+    info["sources"] = list(dict.fromkeys(k for g in groups for k in g["links"]))
+    if groups:
+        info["multi"] = len(groups) > 1
+    else:
+        # More than one main-server button, or a list of per-issue links = multi-file pack.
+        buttons = content.select('a[title="DOWNLOAD NOW" i]')
+        info["multi"] = len(buttons) > 1 or (not buttons and bool(content.select("li a")))
     return info

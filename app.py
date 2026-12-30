@@ -12,6 +12,7 @@ import requests
 from flask import Flask, request, jsonify, send_file, render_template
 import comics
 import folder_art
+import hosts
 
 app = Flask(__name__)
 # Scratch dir: yt-dlp works here, and "download to my device" jobs are served from here.
@@ -448,6 +449,7 @@ def check_status(job_id):
         # comics jobs only
         "progress": job.get("progress"),
         "files": job.get("files"),
+        "warnings": job.get("warnings"),
         "bytes": dir_size(scratch) if scratch and job["status"] == "downloading" else None,
     })
 
@@ -481,7 +483,8 @@ GETCOMICS_RE = re.compile(r"^https?://(www\.)?getcomics\.(org|info)/[^/]+/[^/]+"
 
 def dir_size(path):
     total = 0
-    for dirpath, _dirs, files in os.walk(path):
+    for dirpath, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if not d.startswith(".temp-")]  # CBR->CBZ repack scratch
         for f in files:
             try:
                 total += os.path.getsize(os.path.join(dirpath, f))
@@ -503,41 +506,101 @@ def comic_target(publisher, series, year, loose=False):
     return os.path.join(COMICS_DIR, publisher, comics.series_folder(series, year))
 
 
+def comic_files(scratch):
+    found = []
+    for dirpath, dirs, files in os.walk(scratch):
+        dirs[:] = [d for d in dirs if not d.startswith(".temp-")]
+        found += [os.path.join(dirpath, f) for f in files
+                  if os.path.splitext(f)[1].lower() in comics.COMIC_EXTS]
+    return found
+
+
+def run_get_comics(job, url, scratch, timeout):
+    log = []
+    env = {**os.environ, "FORCE_COLOR": "0", "NO_COLOR": "1"}
+    proc = subprocess.Popen(
+        ["get-comics", "-u", url, "-o", scratch, "-z"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+    )
+    killer = threading.Timer(timeout, proc.kill)
+    killer.start()
+    try:
+        for line in proc.stdout:
+            line = ANSI_RE.sub("", line).strip()
+            if line and not set(line) <= set("-"):
+                log.append(line)
+                job["progress"] = line[:160]
+        proc.wait()
+    finally:
+        killer.cancel()
+    if proc.returncode and proc.returncode < 0:
+        raise RuntimeError(f"Download timed out ({DOWNLOAD_TIMEOUT // 60} min limit)")
+    return log
+
+
+def _norm_title(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+GC_FAILED = "No downloads succeeded for comic:"
+
+
 def run_comic_download(job_id, url, publisher, series, year, loose=False):
     job = jobs[job_id]
     scratch = os.path.join(DOWNLOAD_DIR, f"{job_id}-comic")
     os.makedirs(scratch, exist_ok=True)
     job["scratch"] = scratch
+    deadline = time.time() + DOWNLOAD_TIMEOUT
     log = []
-    env = {**os.environ, "FORCE_COLOR": "0", "NO_COLOR": "1"}
     try:
-        proc = subprocess.Popen(
-            ["get-comics", "-u", url, "-o", scratch, "-z"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
-        )
-        killer = threading.Timer(DOWNLOAD_TIMEOUT, proc.kill)
-        killer.start()
+        session = hosts.new_session(BROWSER_UA)
+        # Our own read of the post's links, to fetch from hosts get-comics doesn't know.
+        # If it fails, get-comics (which loads the page in a browser) is still tried.
+        groups = []
         try:
-            for line in proc.stdout:
-                line = ANSI_RE.sub("", line).strip()
-                if line and not set(line) <= set("-"):
-                    log.append(line)
-                    job["progress"] = line[:160]
-            proc.wait()
-        finally:
-            killer.cancel()
-        if proc.returncode and proc.returncode < 0:
-            raise RuntimeError(f"Download timed out ({DOWNLOAD_TIMEOUT // 60} min limit)")
+            res = session.get(url, timeout=20)
+            res.raise_for_status()
+            groups = comics.parse_post(res.text)["groups"]
+        except Exception:
+            pass
 
-        found = []
-        for dirpath, dirs, files in os.walk(scratch):
-            dirs[:] = [d for d in dirs if not d.startswith(".temp-")]
-            found += [os.path.join(dirpath, f) for f in files
-                      if os.path.splitext(f)[1].lower() in comics.COMIC_EXTS]
+        if not groups or any(g["links"].keys() & hosts.GETCOMICS_HOSTS for g in groups):
+            log = run_get_comics(job, url, scratch, max(60, deadline - time.time()))
+        found = comic_files(scratch)
+
+        # Retry, from Pixeldrain / Terabox, every book get-comics couldn't get: all of
+        # them if it saved nothing, otherwise those it reported failing (matched by
+        # title) or that only have hosts it can't use.
+        errors = []
+        if groups:
+            failed = {_norm_title(l[len(GC_FAILED):]) for l in log if l.startswith(GC_FAILED)}
+            retry = groups if not found else [
+                g for g in groups
+                if not g["links"].keys() & hosts.GETCOMICS_HOSTS or _norm_title(g["title"]) in failed]
+            unmatched = len(failed - {_norm_title(g["title"]) for g in retry}) if found else 0
+            if unmatched:
+                errors.append(f"{unmatched} book(s) failed in get-comics and couldn't be retried")
+            for i, group in enumerate(retry):
+                def progress(msg, _i=i):
+                    prefix = f"[{_i + 1}/{len(retry)}] " if len(retry) > 1 else ""
+                    job["progress"] = (prefix + msg)[:160]
+                try:
+                    hosts.download_group(session, group, scratch, deadline, progress)
+                except hosts.HostError as e:
+                    name = group["title"] if len(groups) > 1 else ""
+                    errors.append(f"{name + ' - ' if name else ''}{e}")
+                if time.time() > deadline:
+                    errors.append(f"Download timed out ({DOWNLOAD_TIMEOUT // 60} min limit)")
+                    break
+            found = comic_files(scratch)
+
         if not found:
+            if errors:
+                raise RuntimeError("; ".join(errors))
             # get-comics exits 0 even when every host failed; surface its last complaint.
             errs = [l for l in log if "error" in l.lower() or "no downloads" in l.lower()]
             raise RuntimeError((errs or log or ["get-comics produced no comic files"])[-1])
+        job["warnings"] = errors
 
         # A post is one unit (single issue, TPB, or a story-arc pack whose files span
         # several series), so everything goes into the folder confirmed on the card.
@@ -618,6 +681,25 @@ def comics_info():
     except Exception as e:
         # Preview is best-effort; get-comics loads the page with a real browser anyway.
         info["warning"] = f"Couldn't load page preview ({e.__class__.__name__})"
+
+    groups = info.pop("groups", [])
+    info["sources"] = [hosts.LABELS.get(k, k) for k in info.get("sources", [])]
+    stuck = [g for g in groups if not any(hosts.usable(k) for k in g["links"])]
+    if stuck:
+        only = ", ".join(dict.fromkeys(hosts.LABELS.get(k, k) for g in stuck for k in g["links"]))
+        what = "This post" if len(stuck) == len(groups) else f"{len(stuck)} of {len(groups)} books"
+        hint = " (set TERABOX_COOKIE to use Terabox)" if "Terabox" in only else ""
+        info["warning"] = f"{what} can only be downloaded from {only}{hint}"
+    if not info.get("size") and len(groups) == 1 and "pixeldrain" in groups[0]["links"]:
+        try:
+            session = hosts.new_session(BROWSER_UA)
+            files = hosts.pixeldrain_files(
+                session, hosts.resolve_redirect(session, groups[0]["links"]["pixeldrain"]))
+            total = sum(f["size"] or 0 for f in files)
+            if total:
+                info["size"] = f"{total / 2**20:.0f} MB" if total < 2**30 else f"{total / 2**30:.2f} GB"
+        except Exception:
+            pass
 
     series, year = comics.parse_comic_name(info["title"])
     year = year or info.get("year")
